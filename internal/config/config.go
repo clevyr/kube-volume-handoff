@@ -11,7 +11,7 @@ type Config struct {
 	Selector string `env:"SELECTOR" envDefault:"volume-handoff.clevyr.com/enabled=true"`
 	// How long a new pod must be stuck before the old ReplicaSet is scaled down.
 	// Gives normal volume attach churn time to settle.
-	GracePeriod time.Duration `env:"GRACE_PERIOD" envDefault:"1m"`
+	GracePeriod time.Duration `env:"GRACE_PERIOD" envDefault:"15s"`
 	// How often to check for stuck rollouts.
 	Interval time.Duration `env:"INTERVAL" envDefault:"15s"`
 	// Log what would change without scaling anything down.
