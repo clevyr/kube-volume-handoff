@@ -54,28 +54,9 @@ func run() error {
 	slog.Info("Watching for stuck rollouts",
 		"selector", conf.Selector,
 		"grace_period", conf.GracePeriod.String(),
-		"interval", conf.Interval.String(),
+		"resync_period", conf.ResyncPeriod.String(),
 	)
-
-	ticker := time.NewTicker(conf.Interval)
-	defer ticker.Stop()
-	for {
-		sum, err := h.Run(ctx)
-		switch {
-		case err != nil:
-			slog.Error("Check failed", "error", err)
-		case sum.Stuck != 0 || sum.Errors != 0:
-			slog.Info("Check finished", "stuck", sum.Stuck, "scaled_down", sum.ScaledDown, "errors", sum.Errors)
-		default:
-			slog.Debug("Check finished", "stuck", 0)
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
+	return h.Run(ctx, conf.ResyncPeriod)
 }
 
 // newKubeClient builds a client from the kubeconfig if available, otherwise from the in-cluster environment.

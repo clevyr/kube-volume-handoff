@@ -16,7 +16,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [pods]
-    verbs: [list]
+    verbs: [list, watch]
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [get]

@@ -15,10 +15,10 @@ serving, but the rollout is stuck until someone deletes the old pod.
 
 `Recreate` avoids that, but costs a short outage on every env or image change.
 
-kube-volume-handoff gives you both. Every `INTERVAL` it looks at opted-in pods, and when one has been stuck for
-`GRACE_PERIOD` it scales the Deployment's old ReplicaSet to 0. The volume detaches, attaches to the new pod's node, and
-the rollout finishes. During a rolling update the Deployment controller only ever scales old ReplicaSets down, so it
-does not undo this.
+kube-volume-handoff gives you both. It watches opted-in pods that are scheduled but still `Pending`, and when one has
+been stuck for `GRACE_PERIOD` (default 15s) it scales the Deployment's old ReplicaSet to 0. The volume detaches,
+attaches to the new pod's node, and the rollout finishes. During a rolling update the Deployment controller only ever
+scales old ReplicaSets down, so it does not undo this.
 
 Node drains (k8s upgrades) don't need this at all: eviction deletes the old pod first, the volume detaches, and the
 replacement attaches it. kube-volume-handoff only matters for rollouts (env change, image bump, `rollout restart`) that
@@ -88,7 +88,7 @@ DRY_RUN=true LOG_LEVEL=debug go run .
 `deploy/` contains a Namespace, ServiceAccount, RBAC, and a single-replica Deployment. It ships with `DRY_RUN=true`;
 flip it once the logs look right.
 
-RBAC is cluster-wide `list` on pods, `get` on PVCs and Deployments, and `get`/`patch` on ReplicaSets.
+RBAC is cluster-wide `list`/`watch` on pods, `get` on PVCs and Deployments, and `get`/`patch` on ReplicaSets.
 
 ## CI
 
