@@ -43,10 +43,8 @@ Label the pod template and add a preferred affinity so rollouts normally stay on
 ```yaml
 spec:
   strategy:
+    # The default 25% surge/unavailable rounds to 1/0 for a single replica.
     type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
   template:
     metadata:
       labels:
