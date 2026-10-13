@@ -16,9 +16,9 @@ serving, but the rollout is stuck until someone deletes the old pod.
 `Recreate` avoids that, but costs a short outage on every env or image change.
 
 kube-volume-handoff gives you both. It watches pods that are scheduled but still `Pending`, and when one from an
-opted-in Deployment has been stuck for `GRACE_PERIOD` (default 15s) it scales the Deployment's old ReplicaSet to 0. The volume detaches,
-attaches to the new pod's node, and the rollout finishes. During a rolling update the Deployment controller only ever
-scales old ReplicaSets down, so it does not undo this.
+opted-in Deployment has been stuck for `GRACE_PERIOD` (default 15s) it scales the Deployment's old ReplicaSet to 0.
+The volume detaches, attaches to the new pod's node, and the rollout finishes. During a rolling update the Deployment
+controller only ever scales old ReplicaSets down, so it does not undo this.
 
 Node drains (k8s upgrades) don't need this at all: eviction deletes the old pod first, the volume detaches, and the
 replacement attaches it. kube-volume-handoff only matters for rollouts (env change, image bump, `rollout restart`) that
