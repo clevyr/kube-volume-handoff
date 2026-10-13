@@ -15,13 +15,16 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	appslisters "k8s.io/client-go/listers/apps/v1"
 )
 
 const revisionAnnotation = "deployment.kubernetes.io/revision"
@@ -29,14 +32,18 @@ const revisionAnnotation = "deployment.kubernetes.io/revision"
 var ErrNoController = errors.New("no controller")
 
 type Handoff struct {
-	Client   kubernetes.Interface
+	Client kubernetes.Interface
+	// Label selector for Deployments that opt in.
 	Selector string
 	Grace    time.Duration
 	DryRun   bool
 	Now      func() time.Time
+
+	// Opted-in Deployments. Set by Run.
+	deployments appslisters.DeploymentLister
 }
 
-// podSelector limits the watch to scheduled pods that haven't started. Applied server-side alongside the label selector.
+// podSelector limits the watch to scheduled pods that haven't started.
 const podSelector = "status.phase=Pending,spec.nodeName!="
 
 // Sync checks one pod and hands its volumes over if it is stuck.
@@ -47,24 +54,52 @@ func (h *Handoff) Sync(ctx context.Context, pod *corev1.Pod) (time.Duration, err
 		len(claimNames(pod)) == 0 {
 		return 0, nil
 	}
+	deploy := h.deploymentFor(pod)
+	if deploy == nil {
+		return 0, nil
+	}
 	if wait := h.Grace - h.Now().Sub(pod.CreationTimestamp.Time); wait > 0 {
 		return wait, nil
 	}
-	_, err := h.handle(ctx, pod)
+	_, err := h.handle(ctx, pod, deploy)
 	return 0, err
+}
+
+// deploymentFor returns the opted-in Deployment that owns the pod, or nil.
+// It only reads the cache, so pods that didn't opt in cost no API calls.
+// ReplicaSets are named "<deployment>-<pod-template-hash>"; handle confirms ownership against the live ReplicaSet.
+func (h *Handoff) deploymentFor(pod *corev1.Pod) *appsv1.Deployment {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil || ref.Kind != "ReplicaSet" {
+		return nil
+	}
+	i := strings.LastIndex(ref.Name, "-")
+	if i <= 0 {
+		return nil
+	}
+	deploy, err := h.deployments.Deployments(pod.Namespace).Get(ref.Name[:i])
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			slog.Error("Get Deployment from cache", "namespace", pod.Namespace, "pod", pod.Name, "error", err)
+		}
+		return nil
+	}
+	return deploy
 }
 
 // handle scales down the old ReplicaSets holding the pod's RWO volumes on other nodes.
 // It returns how many ReplicaSets were scaled down.
-func (h *Handoff) handle(ctx context.Context, pod *corev1.Pod) (int, error) {
-	log := slog.With("namespace", pod.Namespace, "pod", pod.Name, "node", pod.Spec.NodeName)
+func (h *Handoff) handle(ctx context.Context, pod *corev1.Pod, deploy *appsv1.Deployment) (int, error) {
+	log := slog.With("namespace", pod.Namespace, "pod", pod.Name, "node", pod.Spec.NodeName, "deployment", deploy.Name)
 
-	newRS, deploy, err := h.owners(ctx, pod)
+	newRS, err := h.podReplicaSet(ctx, pod, deploy)
 	if err != nil {
-		log.Debug("Skipping pod without a Deployment", "reason", err)
-		return 0, nil
+		if errors.Is(err, ErrNoController) {
+			log.Debug("Skipping pod", "reason", err)
+			return 0, nil
+		}
+		return 0, err
 	}
-	log = log.With("deployment", deploy.Name)
 
 	switch {
 	case deploy.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType:
@@ -147,26 +182,19 @@ func (h *Handoff) handle(ctx context.Context, pod *corev1.Pod) (int, error) {
 	return scaled, nil
 }
 
-// owners returns the pod's ReplicaSet and that ReplicaSet's Deployment.
-func (h *Handoff) owners(ctx context.Context, pod *corev1.Pod) (*appsv1.ReplicaSet, *appsv1.Deployment, error) {
+// podReplicaSet returns the pod's ReplicaSet, confirming the Deployment owns it.
+func (h *Handoff) podReplicaSet(
+	ctx context.Context, pod *corev1.Pod, deploy *appsv1.Deployment,
+) (*appsv1.ReplicaSet, error) {
 	ref := metav1.GetControllerOf(pod)
-	if ref == nil || ref.Kind != "ReplicaSet" {
-		return nil, nil, fmt.Errorf("%w: pod is not owned by a ReplicaSet", ErrNoController)
-	}
 	rs, err := h.Client.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 	if err != nil {
-		return nil, nil, fmt.Errorf("get ReplicaSet: %w", err)
+		return nil, fmt.Errorf("get ReplicaSet: %w", err)
 	}
-
-	ref = metav1.GetControllerOf(rs)
-	if ref == nil || ref.Kind != "Deployment" {
-		return nil, nil, fmt.Errorf("%w: ReplicaSet is not owned by a Deployment", ErrNoController)
+	if owner := metav1.GetControllerOf(rs); owner == nil || owner.UID != deploy.UID {
+		return nil, fmt.Errorf("%w: ReplicaSet is not owned by Deployment %s", ErrNoController, deploy.Name)
 	}
-	deploy, err := h.Client.AppsV1().Deployments(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
-	if err != nil {
-		return nil, nil, fmt.Errorf("get Deployment: %w", err)
-	}
-	return rs, deploy, nil
+	return rs, nil
 }
 
 // rwoClaims returns the pod's claims that can only attach to one node at a time.

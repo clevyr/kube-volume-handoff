@@ -15,10 +15,10 @@ serving, but the rollout is stuck until someone deletes the old pod.
 
 `Recreate` avoids that, but costs a short outage on every env or image change.
 
-kube-volume-handoff gives you both. It watches opted-in pods that are scheduled but still `Pending`, and when one has
-been stuck for `GRACE_PERIOD` (default 15s) it scales the Deployment's old ReplicaSet to 0. The volume detaches,
-attaches to the new pod's node, and the rollout finishes. During a rolling update the Deployment controller only ever
-scales old ReplicaSets down, so it does not undo this.
+kube-volume-handoff gives you both. It watches pods that are scheduled but still `Pending`, and when one from an
+opted-in Deployment has been stuck for `GRACE_PERIOD` (default 15s) it scales the Deployment's old ReplicaSet to 0.
+The volume detaches, attaches to the new pod's node, and the rollout finishes. During a rolling update the Deployment
+controller only ever scales old ReplicaSets down, so it does not undo this.
 
 Node drains (k8s upgrades) don't need this at all: eviction deletes the old pod first, the volume detaches, and the
 replacement attaches it. kube-volume-handoff only matters for rollouts (env change, image bump, `rollout restart`) that
@@ -28,19 +28,27 @@ start while the old pod's node can't take the new one.
 
 A pod is handed the volume only if **all** of these hold:
 
-- It matches `SELECTOR` (default `volume-handoff.clevyr.com/enabled=true`).
 - It is scheduled to a node, still `Pending`, and older than `GRACE_PERIOD`.
-- It belongs to the current ReplicaSet of a `RollingUpdate`, unpaused Deployment.
+- It belongs to the current ReplicaSet of a `RollingUpdate`, unpaused Deployment that matches `SELECTOR` (default
+  `volume-handoff.clevyr.com/enabled=true`).
 - One of its PVCs is `ReadWriteOnce` (and not `ReadWriteMany`), and is used by a running pod on a **different** node.
 - Every such pod belongs to an **older** ReplicaSet of the **same** Deployment and is not already terminating.
 
 If a volume is held by anything else, it logs a warning and does nothing.
 
+Opted-in Deployments are cached, so pods from other Deployments are skipped without any API calls. When an opted-in
+Deployment's spec changes (it opts in, is unpaused, or starts a new revision), pending pods in its namespace are
+checked again.
+
 ## Opting in
 
-Label the pod template and add a preferred affinity so rollouts normally stay on the same node:
+Label the Deployment itself (not its pod template, so opting in or out doesn't trigger a rollout), and add a preferred
+affinity so rollouts normally stay on the same node:
 
 ```yaml
+metadata:
+  labels:
+    volume-handoff.clevyr.com/enabled: "true"
 spec:
   strategy:
     # The default 25% surge/unavailable rounds to 1/0 for a single replica.
@@ -49,7 +57,6 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: wordpress
-        volume-handoff.clevyr.com/enabled: "true"
     spec:
       affinity:
         podAffinity:
@@ -88,7 +95,7 @@ DRY_RUN=true LOG_LEVEL=debug go run .
 `deploy/` contains a Namespace, ServiceAccount, RBAC, and a single-replica Deployment. It ships with `DRY_RUN=true`;
 flip it once the logs look right.
 
-RBAC is cluster-wide `list`/`watch` on pods, `get` on PVCs and Deployments, and `get`/`patch` on ReplicaSets.
+RBAC is cluster-wide `list`/`watch` on pods and Deployments, `get` on PVCs, and `get`/`patch` on ReplicaSets.
 
 ## CI
 

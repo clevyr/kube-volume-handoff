@@ -4,28 +4,36 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 )
 
-var ErrCacheSync = errors.New("pod cache did not sync")
+var ErrCacheSync = errors.New("cache did not sync")
 
-// Run watches opted-in pending pods and calls Sync for each until ctx is canceled.
-// Resync re-delivers every cached pod periodically, so pods skipped earlier get another look.
-func (h *Handoff) Run(ctx context.Context, resync time.Duration) error {
-	factory := informers.NewSharedInformerFactoryWithOptions(h.Client, resync,
+// Run watches scheduled pending pods and opted-in Deployments, and calls Sync for each affected pod until ctx is
+// canceled.
+func (h *Handoff) Run(ctx context.Context) error {
+	podFactory := informers.NewSharedInformerFactoryWithOptions(h.Client, 0,
 		informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
-			opts.LabelSelector = h.Selector
 			opts.FieldSelector = podSelector
 		}),
 	)
-	pods := factory.Core().V1().Pods()
+	pods := podFactory.Core().V1().Pods()
+
+	deployFactory := informers.NewSharedInformerFactoryWithOptions(h.Client, 0,
+		informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+			opts.LabelSelector = h.Selector
+		}),
+	)
+	deploys := deployFactory.Apps().V1().Deployments()
+	h.deployments = deploys.Lister()
 
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.DefaultTypedControllerRateLimiter[cache.ObjectName](),
@@ -33,21 +41,52 @@ func (h *Handoff) Run(ctx context.Context, resync time.Duration) error {
 	)
 	defer queue.ShutDown()
 
-	enqueue := func(obj any) {
+	enqueuePod := func(obj any) {
 		if name, err := cache.ObjectToName(obj); err == nil {
 			queue.Add(name)
 		}
 	}
 	if _, err := pods.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    enqueue,
-		UpdateFunc: func(_, obj any) { enqueue(obj) },
+		AddFunc:    enqueuePod,
+		UpdateFunc: func(_, obj any) { enqueuePod(obj) },
 	}); err != nil {
 		return err
 	}
 
-	factory.Start(ctx.Done())
-	defer factory.Shutdown()
-	if !cache.WaitForCacheSync(ctx.Done(), pods.Informer().HasSynced) {
+	// A Deployment that opts in, unpauses, or starts a new revision can turn an already-pending pod into one we act
+	// on, without the pod itself changing. Recheck the namespace's pending pods; there are rarely more than a few.
+	enqueueNamespace := func(obj any) {
+		deploy, ok := obj.(*appsv1.Deployment)
+		if !ok {
+			return
+		}
+		list, err := pods.Lister().Pods(deploy.Namespace).List(labels.Everything())
+		if err != nil {
+			return
+		}
+		for _, pod := range list {
+			queue.Add(cache.MetaObjectToName(pod))
+		}
+	}
+	if _, err := deploys.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: enqueueNamespace,
+		UpdateFunc: func(oldObj, newObj any) {
+			// Status updates are frequent during a rollout; only spec changes matter.
+			oldDeploy, ok1 := oldObj.(*appsv1.Deployment)
+			newDeploy, ok2 := newObj.(*appsv1.Deployment)
+			if ok1 && ok2 && oldDeploy.Generation != newDeploy.Generation {
+				enqueueNamespace(newObj)
+			}
+		},
+	}); err != nil {
+		return err
+	}
+
+	podFactory.Start(ctx.Done())
+	deployFactory.Start(ctx.Done())
+	defer podFactory.Shutdown()
+	defer deployFactory.Shutdown()
+	if !cache.WaitForCacheSync(ctx.Done(), pods.Informer().HasSynced, deploys.Informer().HasSynced) {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -76,7 +115,7 @@ func (h *Handoff) processNext(
 
 	pod, err := lister.Pods(name.Namespace).Get(name.Name)
 	if err != nil {
-		// Gone from the cache: deleted, started, or no longer opted in.
+		// Gone from the cache: deleted or started.
 		if !apierrors.IsNotFound(err) {
 			slog.Error("Get pod from cache", "namespace", name.Namespace, "pod", name.Name, "error", err)
 		}
