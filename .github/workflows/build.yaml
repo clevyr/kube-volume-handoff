@@ -62,7 +62,7 @@ jobs:
             ${{ runner.os }}-go-build-
 
       - name: Inject caches into Docker build
-        uses: reproducible-containers/buildkit-cache-dance@2925f5cfd92896e0f5a155899ff2ed2922b575c6 # v3.4.0
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
         with:
           cache-map: |
             {
