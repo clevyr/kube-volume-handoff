@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-volume-handoff
+  namespace: kube-volume-handoff
+spec:
+  replicas: 1
+  # Two copies would race to scale the same ReplicaSet. Harmless, but noisy.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kube-volume-handoff
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kube-volume-handoff
+    spec:
+      serviceAccountName: kube-volume-handoff
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kube-volume-handoff
+          image: ghcr.io/clevyr/kube-volume-handoff:latest
+          imagePullPolicy: Always
+          env:
+            # Start in dry-run. Flip to "false" once the logged plan looks right.
+            - name: DRY_RUN
+              value: "true"
+            - name: LOG_FORMAT
+              value: json
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
