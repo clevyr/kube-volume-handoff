@@ -36,53 +36,22 @@ type Handoff struct {
 	Now      func() time.Time
 }
 
-type Summary struct {
-	// Opted-in pods that are pending past the grace period.
-	Stuck int
-	// ReplicaSets scaled to zero (or that would be, in dry-run).
-	ScaledDown int
-	Errors     int
-}
+// podSelector limits the watch to scheduled pods that haven't started. Applied server-side alongside the label selector.
+const podSelector = "status.phase=Pending,spec.nodeName!="
 
-// Run checks every opted-in pod once.
-func (h *Handoff) Run(ctx context.Context) (Summary, error) {
-	var sum Summary
-	// Both selectors are applied server-side, so only scheduled pending pods that opted in come back.
-	// isStuck still checks phase and node, since the fake clientset ignores field selectors.
-	pods, err := h.Client.CoreV1().Pods("").List(ctx, metav1.ListOptions{
-		LabelSelector: h.Selector,
-		FieldSelector: "status.phase=Pending,spec.nodeName!=",
-	})
-	if err != nil {
-		return sum, fmt.Errorf("list pods: %w", err)
+// Sync checks one pod and hands its volumes over if it is stuck.
+// It returns how long to wait before checking again, or 0 when no recheck is needed.
+func (h *Handoff) Sync(ctx context.Context, pod *corev1.Pod) (time.Duration, error) {
+	// Phase and node are rechecked here because the fake clientset ignores field selectors.
+	if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodPending || pod.Spec.NodeName == "" ||
+		len(claimNames(pod)) == 0 {
+		return 0, nil
 	}
-
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if !h.isStuck(pod) {
-			continue
-		}
-		sum.Stuck++
-
-		n, err := h.handle(ctx, pod)
-		sum.ScaledDown += n
-		if err != nil {
-			sum.Errors++
-			slog.Error("Handoff failed", "namespace", pod.Namespace, "pod", pod.Name, "error", err)
-		}
+	if wait := h.Grace - h.Now().Sub(pod.CreationTimestamp.Time); wait > 0 {
+		return wait, nil
 	}
-	return sum, nil
-}
-
-// isStuck reports whether a pod is scheduled, still pending, past the grace period, and mounts at least one PVC.
-func (h *Handoff) isStuck(pod *corev1.Pod) bool {
-	if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodPending || pod.Spec.NodeName == "" {
-		return false
-	}
-	if h.Now().Sub(pod.CreationTimestamp.Time) < h.Grace {
-		return false
-	}
-	return len(claimNames(pod)) != 0
+	_, err := h.handle(ctx, pod)
+	return 0, err
 }
 
 // handle scales down the old ReplicaSets holding the pod's RWO volumes on other nodes.
@@ -135,7 +104,7 @@ func (h *Handoff) handle(ctx context.Context, pod *corev1.Pod) (int, error) {
 
 		hlog := log.With("holder", holder.Name, "holder_node", holder.Spec.NodeName)
 		if holder.DeletionTimestamp != nil {
-			hlog.Info("Volume holder is already terminating")
+			hlog.Debug("Volume holder is already terminating")
 			return 0, nil
 		}
 
