@@ -54,9 +54,8 @@ func run() error {
 	slog.Info("Watching for stuck rollouts",
 		"selector", conf.Selector,
 		"grace_period", conf.GracePeriod.String(),
-		"resync_period", conf.ResyncPeriod.String(),
 	)
-	return h.Run(ctx, conf.ResyncPeriod)
+	return h.Run(ctx)
 }
 
 // newKubeClient builds a client from the kubeconfig if available, otherwise from the in-cluster environment.

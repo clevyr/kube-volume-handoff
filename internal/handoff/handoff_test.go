@@ -8,8 +8,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	appslisters "k8s.io/client-go/listers/apps/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 )
 
@@ -36,7 +39,8 @@ func newFixture() *fixture {
 	f := &fixture{}
 	f.deploy = &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: app, Namespace: ns, UID: "deploy-uid",
+			Name: app, Namespace: ns, UID: "deploy-uid", Generation: 1,
+			Labels:      map[string]string{"volume-handoff.clevyr.com/enabled": "true"},
 			Annotations: map[string]string{revisionAnnotation: "2"},
 		},
 		Spec: appsv1.DeploymentSpec{
@@ -73,7 +77,6 @@ func newPod(rs *appsv1.ReplicaSet, name, node string, phase corev1.PodPhase, cre
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: ns, UID: types.UID(name + "-uid"),
 			CreationTimestamp: metav1.NewTime(created),
-			Labels:            map[string]string{"volume-handoff.clevyr.com/enabled": "true"},
 			OwnerReferences:   []metav1.OwnerReference{ownerRef("ReplicaSet", rs.Name, rs.UID)},
 		},
 		Spec: corev1.PodSpec{
@@ -105,6 +108,25 @@ func (f *fixture) handoff(client *fake.Clientset, dryRun bool) *Handoff {
 		DryRun:   dryRun,
 		Now:      func() time.Time { return now },
 	}
+}
+
+// deploymentLister mimics Run's label-filtered Deployment cache.
+func (f *fixture) deploymentLister(t *testing.T) appslisters.DeploymentLister {
+	t.Helper()
+	indexer := cache.NewIndexer(
+		cache.MetaNamespaceKeyFunc,
+		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
+	)
+	sel, err := labels.Parse(selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sel.Matches(labels.Set(f.deploy.Labels)) {
+		if err := indexer.Add(f.deploy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return appslisters.NewDeploymentLister(indexer)
 }
 
 func oldReplicas(t *testing.T, client *fake.Clientset) int32 {
@@ -180,6 +202,18 @@ func TestSync(t *testing.T) {
 			wantOld: 1,
 		},
 		{
+			name:    "Deployment not opted in",
+			mutate:  func(f *fixture) { f.deploy.Labels = nil },
+			wantOld: 1,
+		},
+		{
+			name: "ReplicaSet name matches but owner does not",
+			mutate: func(f *fixture) {
+				f.newRS.OwnerReferences = []metav1.OwnerReference{ownerRef("Deployment", app, "other-uid")}
+			},
+			wantOld: 1,
+		},
+		{
 			name: "holder belongs to another Deployment",
 			mutate: func(f *fixture) {
 				f.oldRS.OwnerReferences = []metav1.OwnerReference{ownerRef("Deployment", "other", "other-uid")}
@@ -195,7 +229,9 @@ func TestSync(t *testing.T) {
 				tt.mutate(f)
 			}
 			client := f.client()
-			requeue, err := f.handoff(client, tt.dryRun).Sync(t.Context(), f.newPod)
+			h := f.handoff(client, tt.dryRun)
+			h.deployments = f.deploymentLister(t)
+			requeue, err := h.Sync(t.Context(), f.newPod)
 			if err != nil {
 				t.Fatalf("Sync: %v", err)
 			}
@@ -211,12 +247,33 @@ func TestSync(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	tests := []struct {
-		name    string
-		mutate  func(f *fixture)
+		name   string
+		mutate func(f *fixture)
+		// change runs after the watcher starts, to check that Deployment events recheck pending pods.
+		change  func(t *testing.T, client *fake.Clientset, deploy *appsv1.Deployment)
 		wantOld int32
 	}{
 		{name: "stuck rollout scales down old ReplicaSet", wantOld: 0},
-		{name: "pod not opted in", mutate: func(f *fixture) { f.newPod.Labels = nil }, wantOld: 1},
+		{name: "Deployment not opted in", mutate: func(f *fixture) { f.deploy.Labels = nil }, wantOld: 1},
+		{
+			name:   "Deployment opts in later",
+			mutate: func(f *fixture) { f.deploy.Labels = nil },
+			change: func(t *testing.T, client *fake.Clientset, deploy *appsv1.Deployment) {
+				deploy.Labels = map[string]string{"volume-handoff.clevyr.com/enabled": "true"}
+				updateDeployment(t, client, deploy)
+			},
+			wantOld: 0,
+		},
+		{
+			name:   "Deployment unpaused later",
+			mutate: func(f *fixture) { f.deploy.Spec.Paused = true },
+			change: func(t *testing.T, client *fake.Clientset, deploy *appsv1.Deployment) {
+				deploy.Spec.Paused = false
+				deploy.Generation++
+				updateDeployment(t, client, deploy)
+			},
+			wantOld: 0,
+		},
 	}
 
 	for _, tt := range tests {
@@ -230,16 +287,20 @@ func TestRun(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan error)
-			go func() { done <- h.Run(ctx, 0) }()
+			go func() { done <- h.Run(ctx) }()
+
+			if tt.change != nil {
+				// Let the watcher sync and pass over the pod once before changing the Deployment.
+				waitFor(func() bool { return false }, 200*time.Millisecond)
+				if got := oldReplicas(t, client); got != 1 {
+					t.Fatalf("old ReplicaSet scaled down before the change: replicas = %d", got)
+				}
+				tt.change(t, client, f.deploy.DeepCopy())
+			}
 
 			// The fake clientset can't signal when the watcher is idle, so poll for the expected state.
 			// A negative case waits out the full timeout to give the watcher a chance to do the wrong thing.
-			for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
-				if tt.wantOld == 0 && oldReplicas(t, client) == 0 {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			waitFor(func() bool { return tt.wantOld == 0 && oldReplicas(t, client) == 0 }, time.Second)
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatalf("Run: %v", err)
@@ -248,5 +309,21 @@ func TestRun(t *testing.T) {
 				t.Errorf("old ReplicaSet replicas = %d, want %d", got, tt.wantOld)
 			}
 		})
+	}
+}
+
+func updateDeployment(t *testing.T, client *fake.Clientset, deploy *appsv1.Deployment) {
+	t.Helper()
+	if _, err := client.AppsV1().Deployments(ns).Update(t.Context(), deploy, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitFor(cond func() bool, timeout time.Duration) {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
