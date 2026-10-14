@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	appslisters "k8s.io/client-go/listers/apps/v1"
@@ -31,6 +32,8 @@ type fixture struct {
 	oldPod *corev1.Pod
 	newPod *corev1.Pod
 	pvc    *corev1.PersistentVolumeClaim
+	// Other pods in the namespace, like a backup Job mounting the same volume.
+	others []*corev1.Pod
 }
 
 // newFixture models a rollout of a single-replica Deployment where the new pod landed on node-b
@@ -97,7 +100,12 @@ func ownerRef(kind, name string, uid types.UID) metav1.OwnerReference {
 }
 
 func (f *fixture) client() *fake.Clientset {
-	return fake.NewClientset(f.deploy, f.oldRS, f.newRS, f.oldPod, f.newPod, f.pvc)
+	objs := make([]runtime.Object, 0, 6+len(f.others))
+	objs = append(objs, f.deploy, f.oldRS, f.newRS, f.oldPod, f.newPod, f.pvc)
+	for _, pod := range f.others {
+		objs = append(objs, pod)
+	}
+	return fake.NewClientset(objs...)
 }
 
 func (f *fixture) handoff(client *fake.Clientset, dryRun bool) *Handoff {
@@ -199,7 +207,8 @@ func TestSync(t *testing.T) {
 				f.oldPod.DeletionTimestamp = ptr.To(metav1.NewTime(now))
 				f.oldPod.Finalizers = []string{"test"}
 			},
-			wantOld: 1,
+			wantRequeue: blockedRecheck,
+			wantOld:     1,
 		},
 		{
 			name:    "Deployment not opted in",
@@ -218,7 +227,27 @@ func TestSync(t *testing.T) {
 			mutate: func(f *fixture) {
 				f.oldRS.OwnerReferences = []metav1.OwnerReference{ownerRef("Deployment", "other", "other-uid")}
 			},
-			wantOld: 1,
+			wantRequeue: blockedRecheck,
+			wantOld:     1,
+		},
+		{
+			name: "backup Job holds the volume",
+			mutate: func(f *fixture) {
+				job := newPod(f.oldRS, "restic-123-xyz", "node-a", corev1.PodRunning, now.Add(-time.Minute))
+				job.OwnerReferences = []metav1.OwnerReference{ownerRef("Job", "restic-123", "job-uid")}
+				f.others = append(f.others, job)
+			},
+			wantRequeue: blockedRecheck,
+			wantOld:     1,
+		},
+		{
+			name: "finished backup Job does not block",
+			mutate: func(f *fixture) {
+				job := newPod(f.oldRS, "restic-123-xyz", "node-a", corev1.PodSucceeded, now.Add(-time.Minute))
+				job.OwnerReferences = []metav1.OwnerReference{ownerRef("Job", "restic-123", "job-uid")}
+				f.others = append(f.others, job)
+			},
+			wantOld: 0,
 		},
 	}
 

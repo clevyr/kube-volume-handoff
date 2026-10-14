@@ -34,7 +34,7 @@ A pod is handed the volume only if **all** of these hold:
 - One of its PVCs is `ReadWriteOnce` (and not `ReadWriteMany`), and is used by a running pod on a **different** node.
 - Every such pod belongs to an **older** ReplicaSet of the **same** Deployment and is not already terminating.
 
-If a volume is held by anything else, it logs a warning and does nothing.
+If a volume is held by anything else (a backup Job, for example), it waits and checks again every 30s.
 
 Opted-in Deployments are cached, so pods from other Deployments are skipped without any API calls. When an opted-in
 Deployment's spec changes (it opts in, is unpaused, or starts a new revision), pending pods in its namespace are

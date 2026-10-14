@@ -46,6 +46,10 @@ type Handoff struct {
 // podSelector limits the watch to scheduled pods that haven't started.
 const podSelector = "status.phase=Pending,spec.nodeName!="
 
+// blockedRecheck is how long to wait before checking a pod again when its volume is held by a pod outside the rollout,
+// like a backup Job. Nothing about the stuck pod or its Deployment changes when that pod finishes, so poll for it.
+const blockedRecheck = 30 * time.Second
+
 // Sync checks one pod and hands its volumes over if it is stuck.
 // It returns how long to wait before checking again, or 0 when no recheck is needed.
 func (h *Handoff) Sync(ctx context.Context, pod *corev1.Pod) (time.Duration, error) {
@@ -61,8 +65,7 @@ func (h *Handoff) Sync(ctx context.Context, pod *corev1.Pod) (time.Duration, err
 	if wait := h.Grace - h.Now().Sub(pod.CreationTimestamp.Time); wait > 0 {
 		return wait, nil
 	}
-	_, err := h.handle(ctx, pod, deploy)
-	return 0, err
+	return h.handle(ctx, pod, deploy)
 }
 
 // deploymentFor returns the opted-in Deployment that owns the pod, or nil.
@@ -88,8 +91,8 @@ func (h *Handoff) deploymentFor(pod *corev1.Pod) *appsv1.Deployment {
 }
 
 // handle scales down the old ReplicaSets holding the pod's RWO volumes on other nodes.
-// It returns how many ReplicaSets were scaled down.
-func (h *Handoff) handle(ctx context.Context, pod *corev1.Pod, deploy *appsv1.Deployment) (int, error) {
+// Like Sync, it returns how long to wait before checking again.
+func (h *Handoff) handle(ctx context.Context, pod *corev1.Pod, deploy *appsv1.Deployment) (time.Duration, error) {
 	log := slog.With("namespace", pod.Namespace, "pod", pod.Name, "node", pod.Spec.NodeName, "deployment", deploy.Name)
 
 	newRS, err := h.podReplicaSet(ctx, pod, deploy)
@@ -140,33 +143,31 @@ func (h *Handoff) handle(ctx context.Context, pod *corev1.Pod, deploy *appsv1.De
 		hlog := log.With("holder", holder.Name, "holder_node", holder.Spec.NodeName)
 		if holder.DeletionTimestamp != nil {
 			hlog.Debug("Volume holder is already terminating")
-			return 0, nil
+			return blockedRecheck, nil
 		}
 
 		rs := metav1.GetControllerOf(holder)
 		if rs == nil || rs.Kind != "ReplicaSet" || rs.Name == newRS.Name {
-			hlog.Warn("Volume is held by a pod outside this rollout")
-			return 0, nil
+			hlog.Info("Volume is held by a pod outside this rollout, checking again later")
+			return blockedRecheck, nil
 		}
 		oldRS, err := h.Client.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, rs.Name, metav1.GetOptions{})
 		if err != nil {
 			return 0, fmt.Errorf("get ReplicaSet %s: %w", rs.Name, err)
 		}
 		if d := metav1.GetControllerOf(oldRS); d == nil || d.UID != deploy.UID {
-			hlog.Warn("Volume is held by a pod from another Deployment")
-			return 0, nil
+			hlog.Warn("Volume is held by a pod from another Deployment, checking again later")
+			return blockedRecheck, nil
 		}
 		if !slices.Contains(oldRSNames, oldRS.Name) {
 			oldRSNames = append(oldRSNames, oldRS.Name)
 		}
 	}
 
-	var scaled int
 	for _, name := range oldRSNames {
 		rlog := log.With("replicaset", name)
 		if h.DryRun {
 			rlog.Info("Would scale old ReplicaSet to 0 (dry run)")
-			scaled++
 			continue
 		}
 
@@ -174,12 +175,11 @@ func (h *Handoff) handle(ctx context.Context, pod *corev1.Pod, deploy *appsv1.De
 		_, err := h.Client.AppsV1().ReplicaSets(pod.Namespace).
 			Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
 		if err != nil {
-			return scaled, fmt.Errorf("scale ReplicaSet %s: %w", name, err)
+			return 0, fmt.Errorf("scale ReplicaSet %s: %w", name, err)
 		}
 		rlog.Info("Scaled old ReplicaSet to 0 to release volume")
-		scaled++
 	}
-	return scaled, nil
+	return 0, nil
 }
 
 // podReplicaSet returns the pod's ReplicaSet, confirming the Deployment owns it.
