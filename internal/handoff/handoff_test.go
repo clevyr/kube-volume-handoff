@@ -41,11 +41,9 @@ type fixture struct {
 func newFixture() *fixture {
 	f := &fixture{}
 	f.deploy = &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: app, Namespace: ns, UID: "deploy-uid", Generation: 1,
-			Labels:      map[string]string{"volume-handoff.clevyr.com/enabled": "true"},
-			Annotations: map[string]string{revisionAnnotation: "2"},
-		},
+		Name: app, Namespace: ns, UID: "deploy-uid", Generation: 1,
+		Labels:      map[string]string{"volume-handoff.clevyr.com/enabled": "true"},
+		Annotations: map[string]string{revisionAnnotation: "2"},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptr.To[int32](1),
 			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RollingUpdateDeploymentStrategyType},
@@ -56,7 +54,7 @@ func newFixture() *fixture {
 	f.oldPod = newPod(f.oldRS, "wordpress-old-abc", "node-a", corev1.PodRunning, now.Add(-24*time.Hour))
 	f.newPod = newPod(f.newRS, "wordpress-new-def", "node-b", corev1.PodPending, now.Add(-5*time.Minute))
 	f.pvc = &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: app, Namespace: ns},
+		Name: app, Namespace: ns,
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 		},
@@ -66,29 +64,23 @@ func newFixture() *fixture {
 
 func newRS(d *appsv1.Deployment, name, revision string) *appsv1.ReplicaSet {
 	return &appsv1.ReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: ns, UID: types.UID(name + "-uid"),
-			Annotations:     map[string]string{revisionAnnotation: revision},
-			OwnerReferences: []metav1.OwnerReference{ownerRef("Deployment", d.Name, d.UID)},
-		},
-		Spec: appsv1.ReplicaSetSpec{Replicas: ptr.To[int32](1)},
+		Name: name, Namespace: ns, UID: types.UID(name + "-uid"),
+		Annotations:     map[string]string{revisionAnnotation: revision},
+		OwnerReferences: []metav1.OwnerReference{ownerRef("Deployment", d.Name, d.UID)},
+		Spec:            appsv1.ReplicaSetSpec{Replicas: ptr.To[int32](1)},
 	}
 }
 
 func newPod(rs *appsv1.ReplicaSet, name, node string, phase corev1.PodPhase, created time.Time) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: ns, UID: types.UID(name + "-uid"),
-			CreationTimestamp: metav1.NewTime(created),
-			OwnerReferences:   []metav1.OwnerReference{ownerRef("ReplicaSet", rs.Name, rs.UID)},
-		},
+		Name: name, Namespace: ns, UID: types.UID(name + "-uid"),
+		CreationTimestamp: metav1.NewTime(created),
+		OwnerReferences:   []metav1.OwnerReference{ownerRef("ReplicaSet", rs.Name, rs.UID)},
 		Spec: corev1.PodSpec{
 			NodeName: node,
 			Volumes: []corev1.Volume{{
-				Name: "data",
-				VolumeSource: corev1.VolumeSource{
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: app},
-				},
+				Name:                  "data",
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: app},
 			}},
 		},
 		Status: corev1.PodStatus{Phase: phase},
@@ -96,7 +88,7 @@ func newPod(rs *appsv1.ReplicaSet, name, node string, phase corev1.PodPhase, cre
 }
 
 func ownerRef(kind, name string, uid types.UID) metav1.OwnerReference {
-	return metav1.OwnerReference{Kind: kind, Name: name, UID: uid, Controller: ptr.To(true)}
+	return metav1.OwnerReference{Kind: kind, Name: name, UID: uid, Controller: new(true)}
 }
 
 func (f *fixture) client() *fake.Clientset {
@@ -204,7 +196,7 @@ func TestSync(t *testing.T) {
 		{
 			name: "holder already terminating",
 			mutate: func(f *fixture) {
-				f.oldPod.DeletionTimestamp = ptr.To(metav1.NewTime(now))
+				f.oldPod.DeletionTimestamp = new(metav1.NewTime(now))
 				f.oldPod.Finalizers = []string{"test"}
 			},
 			wantRequeue: blockedRecheck,
